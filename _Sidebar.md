@@ -2,8 +2,8 @@
 
 **Architecture**
 - [[Architecture]]
-- [[Architecture-Encryption|Encryption]]
-- [[Architecture-AsyncPeer|AsyncPeer]]
+- [[Architecture-Encryption|Architecture/Encryption]]
+- [[Architecture-AsyncPeer|Architecture/AsyncPeer]]
 - *Target design (PQC) — planned*
 
 **Protocol**

@@ -1,102 +1,117 @@
-# AsyncPeer architecture
+# AsyncPeer architecture — package overview
 
-`com.h4rl3y.peerdroid.network.AsyncPeer`
+`com.h4rl3y.peerdroid.network` — previously one monolithic `AsyncPeer` class, now split into four collaborators. Each has its own design doc with full diagrams:
 
-Async, callback-driven wrapper around a raw TCP socket (`Socket`/`ServerSocket`) that handles connection setup, peer-ID exchange, key exchange, and encrypted message send/receive — all in one class. Unlike the layered target design in [[Architecture/Overview]] (UI → session manager → ratchet → CryptoUtils → transport), `AsyncPeer` currently bundles session management, crypto, and transport together as private inner classes. Worth keeping in mind for the PQC migration — see **Structural note** at the bottom.
+- [[Implementation/PeerConnection]] — raw socket lifecycle
+- [[Implementation/SessionManager]] — handshake + key derivation
+- [[Implementation/MessageListener]] — receive thread + message queue
+- [[Implementation/AsyncPeer]] — facade wiring the above together
 
-## Responsibilities
+This page is the map between them.
 
-- Accept or initiate a socket connection (`acceptConnectionAsync` / `connectToPeerAsync`)
-- Exchange peer identifiers (`exchangePeerId`)
-- Run key exchange and derive a symmetric key (`performKeyExchangeAsync`)
-- Encrypt outgoing / decrypt incoming messages transparently
-- Buffer incoming messages in a queue and dispatch them via callback
-- Expose connection state and clean shutdown (`close`)
-
-## Threading model
-
-Three thread contexts are in play, coordinated through an `ExecutorService` (fixed pool of 4) and one dedicated daemon thread:
+## Composition
 
 ```mermaid
-flowchart TD
-    CT[Calling thread<br/>UI or app code] -->|submits work| EX[ExecutorService<br/>fixed pool, 4 threads]
-    EX -->|acceptConnectionAsync<br/>connectToPeerAsync| SOCK[Socket setup]
-    EX -->|performKeyExchangeAsync| KEX[Key exchange]
-    KEX -->|spawns| LT[Listener thread<br/>daemon, blocking readLine]
-    LT -->|decrypts, enqueues| Q[BlockingQueue&lt;String&gt;]
-    LT -->|dispatches via| EX
-    EX -->|onMessageReceived callback| CT
-    EX -->|sendMessageAsync| SOCK
+classDiagram
+    class AsyncPeer {
+        -PeerConnection connection
+        -SessionManager session
+        -MessageListener listener
+        -ExecutorService executorService
+        +acceptConnectionAsync()
+        +connectToPeerAsync()
+        +performKeyExchangeAsync()
+        +sendMessageAsync()
+        +pollMessage()
+        +close()
+    }
+    class PeerConnection {
+        +acceptConnectionAsync()
+        +connectToPeerAsync()
+        +exchangePeerId()
+        +sendLine()
+        +getReader()
+        +close()
+    }
+    class SessionManager {
+        -KeyExchange keyExchange
+        -SecretKey encryptionKey
+        +performKeyExchangeAsync()
+        +getEncryptionKey()
+        +isEncrypted()
+    }
+    class MessageListener {
+        -BlockingQueue~String~ messageQueue
+        -Thread listenerThread
+        +start()
+        +stop()
+        +pollMessage()
+    }
+    class CryptoUtils {
+        <<crypto package>>
+        +encrypt()
+        +decrypt()
+        +getKeyFromString()
+    }
+    class KeyExchange {
+        <<crypto package>>
+        +getPublicKeyString()
+        +getSharedSecretString()
+    }
+
+    AsyncPeer *-- PeerConnection
+    AsyncPeer *-- SessionManager
+    AsyncPeer *-- MessageListener
+    AsyncPeer ..> CryptoUtils : encrypt (send)
+    SessionManager ..> KeyExchange : handshake
+    SessionManager ..> CryptoUtils : getKeyFromString
+    MessageListener ..> CryptoUtils : decrypt
 ```
 
-- **ExecutorService** handles every async entry point (`acceptConnectionAsync`, `connectToPeerAsync`, `performKeyExchangeAsync`, `sendMessageAsync`) and also dispatches received-message callbacks (`processMessageAsync`), so callback code never runs on the listener thread.
-- **Listener thread** is a single dedicated daemon thread started once, after key exchange completes. It blocks on `in.readLine()` — no CPU use while idle — and exits when `running` is set false or the socket returns `null` (remote closed).
-- **BlockingQueue** decouples the listener thread from consumers: `pollMessage()` lets calling code pull messages on its own schedule instead of only reacting to callbacks.
+Only `SessionManager` and `KeyExchange` know anything about the shape of the handshake — that's the isolation the split was for. `PeerConnection` and `MessageListener` have no crypto-algorithm awareness at all.
 
-## Connection lifecycle
+## Who calls whom, over the connection's lifetime
 
 ```mermaid
 sequenceDiagram
     participant App as App code
     participant AP as AsyncPeer
-    participant Sock as Socket
-    participant Listener as Listener thread
+    participant PC as PeerConnection
+    participant SM as SessionManager
+    participant ML as MessageListener
 
-    App->>AP: connectToPeerAsync(addr, port, cb)
-    AP->>Sock: open socket, wrap in/out streams
-    Sock-->>AP: connected
-    AP-->>App: onConnected callback
+    App->>AP: connectToPeerAsync / acceptConnectionAsync
+    AP->>PC: connectToPeerAsync / acceptConnectionAsync
+    PC-->>AP: onConnected
+    AP-->>App: onConnected
 
     App->>AP: exchangePeerId()
-    AP->>Sock: send "PEER_ID:..."
-    Sock-->>AP: receive "PEER_ID:..."
-    AP-->>App: returns remotePeerId
+    AP->>PC: exchangePeerId()
 
     App->>AP: performKeyExchangeAsync(onComplete)
-    AP->>Sock: send DH public key
-    Sock-->>AP: receive peer's DH public key
-    AP->>AP: compute shared secret, SHA-256 → AES key
-    AP->>Listener: startMessageListener()
-    AP-->>App: onComplete callback
+    AP->>SM: performKeyExchangeAsync(executor, connection, ...)
+    SM->>PC: sendLine(publicKey), getReader()
+    SM->>SM: derive encryptionKey
+    SM-->>AP: onComplete
+    AP->>ML: start(reader, encryptionKey, ...)
+    AP-->>App: onComplete
 
-    loop while connected
+    loop messages
         App->>AP: sendMessageAsync(msg)
-        AP->>AP: CryptoUtils.encrypt (AES-256-GCM)
-        AP->>Sock: write ciphertext
-        Sock-->>Listener: incoming ciphertext
-        Listener->>Listener: CryptoUtils.decrypt
-        Listener->>Listener: enqueue + dispatch
-        Listener-->>App: onMessageReceived callback
+        AP->>SM: getEncryptionKey()
+        AP->>PC: sendLine(ciphertext)
+        PC-->>ML: incoming line (via reader)
+        ML-->>App: onMessageReceived
     end
 
     App->>AP: close()
-    AP->>Sock: close socket
-    AP->>Listener: join (up to 2s)
-    AP->>AP: shutdown executor
+    AP->>ML: stop()
+    AP->>PC: close()
 ```
 
-## Crypto integration (as it stands today)
+## Why this shape
 
-`AsyncPeer` embeds two private static inner classes rather than calling the standalone `CryptoUtils`/`KeyExchange` classes documented in [[Architecture/Overview]]:
-
-| Inner class | What it does | State |
-|---|---|---|
-| `KeyExchange` | 1024-bit DH keypair + `KeyAgreement`, same as the standalone version | Same weaknesses as [[Security-Notes]] items 2 & 3 — no signature/authentication over the exchanged public key, not post-quantum |
-| `CryptoUtils` | AES-256-GCM with a fresh 12-byte IV prepended to ciphertext | Already matches the fix in [[Security-Notes]] item 1 — this copy is **not** ECB, unlike the standalone `CryptoUtils` |
-
-So this file is a step ahead on the symmetric side but not on key exchange — worth noting as a discrepancy: two different `CryptoUtils` implementations exist in the codebase (this GCM one, and the standalone ECB one), and they need to be reconciled into one class during migration, not left to drift independently.
-
-## State exposed to callers
-
-- `isConnected()` — socket open and connected
-- `isEncrypted()` — key exchange has completed (`encryptionKey != null`)
-- `getQueueSize()` — backlog of unread messages
-- `waitForConnectionReady(timeoutMillis)` — polls until both I/O streams are live, to avoid a race between async connect and key exchange
-
-## Structural note for the migration
-
-Because `KeyExchange` and `CryptoUtils` live as private static inner classes here, swapping in ML-KEM-768/ML-DSA-65 and a ratchet means either:
-- Rewriting these inner classes in place (keeps the monolithic shape), or
-- Extracting `AsyncPeer` down to transport-only, and pulling session/crypto out into the standalone session-manager + ratchet layer from [[Architecture/Overview]] — the better long-term fit, since it removes the duplicate `CryptoUtils` problem above for free.
-
-Candidate for a [[Decisions]] entry once you pick a direction.
+- `PeerConnection` never imports anything from `com.h4rl3y.peerdroid.crypto` — it can be reused for a future transport variant without dragging crypto assumptions along.
+- `SessionManager` is the only class that changes when DH becomes ML-KEM-768 — everything downstream just asks it for a `SecretKey`, doesn't care how it got one.
+- `MessageListener` doesn't care who derived the key or how — it just decrypts with whatever `SecretKey` it's handed at `start()`.
+- `AsyncPeer` itself has almost no logic left — it's wiring, which is exactly what makes it safe to leave alone during the crypto migration.
